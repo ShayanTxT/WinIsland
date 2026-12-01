@@ -14,8 +14,8 @@ Item {
             spacing: 6
 
             Rectangle {
-                height: 26; radius: 13
-                width: styleRow.implicitWidth + 6
+                implicitHeight: 26; radius: 13
+                implicitWidth: styleRow.implicitWidth + 6
                 color: "#14FFFFFF"
                 border.color: "#20FFFFFF"; border.width: 1
 

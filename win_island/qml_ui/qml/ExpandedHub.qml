@@ -86,13 +86,22 @@ Item {
 
                             height: 24
                             radius: 12
-                            width: isActive ? Math.max(58, Math.min(102, 26 + tabTxt.implicitWidth + 12)) : 25
+                            width: isActive ? Math.max(58, Math.min(108, 26 + tabMeas.implicitWidth + 12)) : 25
                             color: isActive ? "#26FFFFFF" : (tabMa.containsMouse ? "#14FFFFFF" : "transparent")
                             border.color: isActive ? "#30FFFFFF" : "transparent"
                             border.width: 1
 
-                            Behavior on width { SpringAnimation { spring: 22.0; damping: 0.64; epsilon: 0.3 } }
+                            Behavior on width { NumberAnimation { duration: 210; easing.type: Easing.OutCubic } }
                             Behavior on color { ColorAnimation { duration: 120 } }
+
+                            Text {
+                                id: tabMeas
+                                visible: false
+                                text: bridge.tr(modelData.key, bridge.language)
+                                font.family: "Segoe UI Variable Text"
+                                font.pixelSize: 11
+                                font.weight: Font.Bold
+                            }
 
                             VectorIcon {
                                 x: isActive ? 7 : (parent.width - width) / 2
@@ -108,7 +117,7 @@ Item {
                                 anchors.verticalCenter: parent.verticalCenter
                                 x: 25
                                 width: Math.max(10, parent.width - 31)
-                                text: bridge.tr(modelData.key, bridge.language)
+                                text: tabMeas.text
                                 color: "#FFFFFF"
                                 font.family: "Segoe UI Variable Text"
                                 font.pixelSize: 11
