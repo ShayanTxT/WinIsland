@@ -62,8 +62,13 @@
 
 ## نصب و اجرا
 
+### روش ۱: فایل اجرایی آماده (`.exe` بدون نیاز به پایتون)
+آخرین نسخه **`WinIsland.exe`** را از بخش [Releases](https://github.com/ShayanTxT/WinIsland/releases) دانلود و مستقیماً اجرا کنید.
+
+### روش ۲: اجرا از سورس کد
+
 ```bash
-git clone https://github.com/<your-username>/WinIsland.git
+git clone https://github.com/ShayanTxT/WinIsland.git
 cd WinIsland
 pip install -r requirements.txt
 ```

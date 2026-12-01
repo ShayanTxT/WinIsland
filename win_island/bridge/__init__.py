@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import subprocess
+import sys
 import threading
 from pathlib import Path
 from typing import Any
+
+from win_island.config import get_config_dir
 
 _LOCK = threading.Lock()
 _BRIDGE_CLS: Any = None
@@ -48,11 +51,21 @@ def get_native_bridge() -> Any:
 
         here = Path(__file__).resolve().parent
         cs_path = here / "WinRTBridge.cs"
-        dll_path = here / "WinRTBridge.dll"
+        bundled_dll = here / "WinRTBridge.dll"
 
-        needs_build = (not dll_path.exists()) or (
-            cs_path.exists() and cs_path.stat().st_mtime > dll_path.stat().st_mtime
-        )
+        if getattr(sys, "frozen", False):
+            if bundled_dll.exists():
+                dll_path = bundled_dll
+                needs_build = False
+            else:
+                dll_path = get_config_dir() / "WinRTBridge.dll"
+                needs_build = not dll_path.exists()
+        else:
+            dll_path = bundled_dll
+            needs_build = (not dll_path.exists()) or (
+                cs_path.exists() and cs_path.stat().st_mtime > dll_path.stat().st_mtime
+            )
+
         if needs_build:
             ok = _compile_bridge(cs_path, dll_path)
             if not ok and not dll_path.exists():

@@ -60,8 +60,13 @@ Hardware-accelerated **100Hz Dynamic Island** built for **Windows 11** using **P
 
 ## Installation & Quick Start
 
+### Option 1: Standalone `.exe` (No Python Required)
+Download the latest **`WinIsland.exe`** from the [Releases](https://github.com/ShayanTxT/WinIsland/releases) page and run it directly.
+
+### Option 2: Run from Source
+
 ```bash
-git clone https://github.com/<your-username>/WinIsland.git
+git clone https://github.com/ShayanTxT/WinIsland.git
 cd WinIsland
 pip install -r requirements.txt
 ```

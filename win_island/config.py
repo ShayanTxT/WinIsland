@@ -78,6 +78,8 @@ class IslandSettings:
 
 
 def _launch_command() -> str:
+    if getattr(sys, "frozen", False):
+        return f'"{sys.executable}"'
     root_dir = Path(__file__).resolve().parent.parent
     pyw = Path(sys.executable).with_name("pythonw.exe")
     exe = str(pyw if pyw.exists() else Path(sys.executable))
