@@ -453,26 +453,19 @@ impl UiState {
         let surface_c0 = base_rgb.tint(self.accent, tint_strength).with_alpha(base_alpha);
         let surface_c1 = base_rgb.with_alpha(base_alpha);
 
-        // 1. Soft Ambient Elliptical Halo outside the capsule
+        // 1. Soft Ambient Rim Glow (kept tight inside window clip region)
         if m.settings.ambient_glow
             && !m.fullscreen_hidden
-            && (m.media.active || m.expanded || m.osd.kind != OsdKind::None)
+            && m.expanded
             && theme != "obsidian"
         {
-            let glow_op = if m.expanded {
-                0.42
-            } else if m.media.is_playing() {
-                0.34
-            } else {
-                0.18
-            };
             g.fill_radial_glow(
                 px + pw * 0.5,
-                py + ph * 0.52,
-                pw * 0.58 + 30.0,
-                ph * 0.62 + 18.0,
-                self.accent.with_alpha(0.55 * glow_op),
-                self.accent.with_alpha(0.18 * glow_op),
+                py + ph * 0.5,
+                pw * 0.48,
+                ph * 0.48,
+                self.accent.with_alpha(0.18),
+                self.accent.with_alpha(0.06),
                 self.accent.with_alpha(0.0),
             );
         }
@@ -565,12 +558,12 @@ impl UiState {
         // 4. Main Capsule Shadow + Surface (with MacBook Concave Notch Ears when style == "notch")
         if !is_notch {
             g.fill_round_rect(
-                px - 1.5,
-                py + 5.0,
-                pw + 3.0,
-                ph + 3.0,
+                px - 1.0,
+                py + 3.0,
+                pw + 2.0,
+                ph + 2.0,
                 pr,
-                Color::rgba(0, 0, 0, 0.45),
+                Color::rgba(0, 0, 0, 0.38),
             );
         }
 

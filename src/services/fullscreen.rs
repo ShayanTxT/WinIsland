@@ -1,20 +1,25 @@
 //! Smart multi-monitor fullscreen & full-coverage maximized window detector.
 
 use std::ffi::c_void;
-use windows::Win32::Foundation::{HWND, LPARAM, RECT};
-use windows::core::BOOL;
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
+use windows::core::{BOOL, PWSTR};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
 };
+use windows::Win32::System::Threading::{
+    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW,
+};
 use windows::Win32::UI::Shell::{
     QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GA_ROOT, GetAncestor, GetClassNameW, GetForegroundWindow, GetWindowRect,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed,
+    EnumWindows, GA_ROOT, GWL_EXSTYLE, GetAncestor, GetClassNameW, GetForegroundWindow,
+    GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 
 fn is_ignored_class(cls: &str) -> bool {
@@ -26,7 +31,63 @@ fn is_ignored_class(cls: &str) -> bool {
             | "Shell_SecondaryTrayWnd"
             | "NotifyIconOverflowWindow"
             | "TaskListThumbnailWnd"
+            | "ForegroundStaging"
+            | "MultitaskingViewFrame"
+            | "Shell_InputSwitchTopLevelWindow"
     )
+}
+
+fn is_desktop_class(cls: &str) -> bool {
+    matches!(cls, "Progman" | "WorkerW")
+}
+
+fn is_ignored_process(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    unsafe {
+        let Ok(hproc) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            hproc,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(hproc);
+        if !ok || len == 0 {
+            return false;
+        }
+        let full = String::from_utf16_lossy(&buf[..len as usize]);
+        let exe = full
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        matches!(
+            exe.as_str(),
+            "wallpaper32.exe"
+                | "wallpaper64.exe"
+                | "webwallpaper32.exe"
+                | "ui32.exe"
+                | "zebar.exe"
+                | "rainmeter.exe"
+                | "lively.exe"
+                | "nvidia overlay.exe"
+                | "nvidia share.exe"
+                | "nvcontainer.exe"
+                | "shellexperiencehost.exe"
+                | "searchhost.exe"
+                | "startmenuexperiencehost.exe"
+                | "textinputhost.exe"
+                | "lockapp.exe"
+                | "explorer.exe"
+        )
+    }
 }
 
 unsafe fn get_visual_rect(hwnd: HWND) -> Option<RECT> {
@@ -107,11 +168,25 @@ unsafe fn is_hwnd_fullscreen_on_rect(
 
     let mut cls_buf = [0u16; 128];
     let len = unsafe { GetClassNameW(hwnd, &mut cls_buf) };
-    if len > 0 {
-        let cls = String::from_utf16_lossy(&cls_buf[..len as usize]);
-        if is_ignored_class(&cls) {
-            return false;
-        }
+    let cls = if len > 0 {
+        String::from_utf16_lossy(&cls_buf[..len as usize])
+    } else {
+        String::new()
+    };
+    if is_ignored_class(&cls) {
+        return false;
+    }
+
+    let ex = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+    if (ex & WS_EX_TRANSPARENT.0) != 0 {
+        return false;
+    }
+    if (ex & WS_EX_NOACTIVATE.0) != 0 && (ex & WS_EX_TOOLWINDOW.0) != 0 {
+        return false;
+    }
+
+    if is_ignored_process(pid) && cls != "CabinetWClass" {
+        return false;
     }
 
     if unsafe { is_cloaked(hwnd) } {
@@ -198,6 +273,15 @@ pub fn is_fullscreen_active_on_rect(tx: i32, ty: i32, tw: i32, th: i32) -> bool 
         }
         extern "system" fn enum_cb(hwnd: HWND, lp: LPARAM) -> BOOL {
             let ctx = unsafe { &mut *(lp.0 as *mut Ctx) };
+            let mut cls_buf = [0u16; 64];
+            let len = unsafe { GetClassNameW(hwnd, &mut cls_buf) };
+            if len > 0 {
+                let cls = String::from_utf16_lossy(&cls_buf[..len as usize]);
+                if is_desktop_class(&cls) && unsafe { IsWindowVisible(hwnd).as_bool() } {
+                    // Everything below Progman / WorkerW is wallpaper or behind desktop.
+                    return BOOL(0);
+                }
+            }
             if unsafe { is_hwnd_fullscreen_on_rect(hwnd, ctx.own_pid, ctx.tx, ctx.ty, ctx.tw, ctx.th) } {
                 ctx.found = true;
                 return BOOL(0);

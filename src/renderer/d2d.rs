@@ -401,7 +401,7 @@ impl GpuEngine {
         unsafe {
             let _ = self.dc.EndDraw(None, None);
             if let Some(ref sc) = self.swapchain {
-                let _ = sc.Present(1, DXGI_PRESENT(0));
+                let _ = sc.Present(0, DXGI_PRESENT(0));
             }
         }
     }
