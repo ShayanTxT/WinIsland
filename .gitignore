@@ -19,6 +19,11 @@ win_island/bridge/*.dll
 *.dll
 *.pdb
 
+# Rust build artifacts
+target/
+**/*.rs.bk
+WinIsland.exe
+
 # User / local config & logs
 *.log
 settings.json

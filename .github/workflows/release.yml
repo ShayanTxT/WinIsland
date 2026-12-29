@@ -16,60 +16,19 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Python 3.13
-        uses: actions/setup-python@v5
+      - name: Install Rust stable toolchain (MSVC)
+        uses: dtolnay/rust-toolchain@stable
         with:
-          python-version: "3.13"
+          targets: x86_64-pc-windows-msvc
 
-      - name: Install dependencies and PyInstaller
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt pyinstaller
+      - name: Configure MSVC & Windows SDK environment
+        uses: ilammy/msvc-dev-cmd@v1
 
-      - name: Precompile WinRTBridge.dll if WinMetadata is present
-        shell: pwsh
-        run: |
-          python -c "from win_island.bridge import _compile_bridge; from pathlib import Path; p=Path('win_island/bridge'); ok=_compile_bridge(p/'WinRTBridge.cs', p/'WinRTBridge.dll'); print('Precompile WinRTBridge.dll:', ok)"
+      - name: Run unit tests
+        run: cargo test --locked
 
-      - name: Build WinIsland.exe
-        shell: pwsh
-        run: |
-          $binArgs = @()
-          if (Test-Path "win_island\bridge\WinRTBridge.dll") {
-            $binArgs = @("--add-binary", "win_island/bridge/WinRTBridge.dll;win_island/bridge")
-          }
-          python -m PyInstaller --noconfirm --clean --onefile --windowed --name WinIsland `
-            --icon "docs/winisland.ico" `
-            --add-data "win_island/qml_ui/qml;win_island/qml_ui/qml" `
-            --add-data "win_island/bridge/WinRTBridge.cs;win_island/bridge" `
-            @binArgs `
-            --collect-all pythonnet `
-            --collect-all clr_loader `
-            --hidden-import PySide6.QtQuickControls2 `
-            --hidden-import PySide6.QtQuick `
-            --hidden-import PySide6.QtQml `
-            --hidden-import PySide6.QtNetwork `
-            --hidden-import PySide6.QtSvg `
-            --hidden-import comtypes.stream `
-            --hidden-import pycaw.pycaw `
-            --exclude-module numpy `
-            --exclude-module matplotlib `
-            --exclude-module pygame `
-            --exclude-module scipy `
-            --exclude-module pandas `
-            --exclude-module tkinter `
-            --exclude-module qt_material `
-            --exclude-module PySide6.QtWebEngineCore `
-            --exclude-module PySide6.QtWebEngineWidgets `
-            --exclude-module PySide6.QtPdf `
-            --exclude-module PySide6.QtCharts `
-            --exclude-module PySide6.QtDataVisualization `
-            --exclude-module PySide6.Qt3DCore `
-            --exclude-module PySide6.QtMultimedia `
-            --exclude-module PySide6.QtDesigner `
-            --exclude-module PySide6.QtHelp `
-            --exclude-module PySide6.QtTest `
-            run_island.pyw
+      - name: Build ultra-light WinIsland.exe
+        run: cargo build --release --locked
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
@@ -78,7 +37,9 @@ jobs:
         shell: pwsh
         run: |
           $tag = $env:GITHUB_REF_NAME
-          gh release create $tag dist/WinIsland.exe `
-            --title "WinIsland $tag" `
-            --notes "Standalone Windows 11 Dynamic Island executable (`WinIsland.exe`)." `
+          $exe = "target/release/WinIsland.exe"
+          $kb = [math]::Round((Get-Item $exe).Length / 1024, 1)
+          gh release create $tag $exe `
+            --title "WinIsland $tag (Native Rust)" `
+            --notes "Ultra-light native Rust + Direct2D 1.1 / DirectComposition standalone executable (WinIsland.exe, ${kb} KB)." `
             --verify-tag
