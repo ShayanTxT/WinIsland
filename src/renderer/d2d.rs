@@ -1,61 +1,43 @@
-//! Hardware Direct3D 11 + DirectComposition + Direct2D 1.1 + DirectWrite + WIC GPU engine.
+//! Pure software Direct2D 1.1 + DirectWrite + WIC rendering engine with dynamic DIB
+//! and UpdateLayeredWindow per-pixel alpha compositing (zero D3D11/DXGI/GPU driver overhead).
 
 use crate::math::{Color, extract_accent_from_bgra};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use windows::Win32::Foundation::{GENERIC_WRITE, HWND};
+use windows::Win32::Foundation::{COLORREF, GENERIC_WRITE, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
     D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
     D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    CLSID_D2D1GaussianBlur, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL,
-    D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
-    D2D1_BUFFER_PRECISION_8BPC_UNORM, D2D1_CAP_STYLE_ROUND, D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED,
-    D2D1_COLOR_SPACE_SRGB, D2D1_DEBUG_LEVEL_NONE, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-    D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_OPTIONS, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_GAUSSIANBLUR_PROP_BORDER_MODE, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,
-    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_INTERPOLATION_MODE_LINEAR,
-    D2D1_LAYER_PARAMETERS1, D2D1_LINE_JOIN_ROUND, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_PROPERTY_TYPE_FLOAT, D2D1_PROPERTY_TYPE_UINT32, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+    D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_ROUND, D2D1_DEBUG_LEVEL_NONE,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_FACTORY_OPTIONS, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
+    D2D1_GAMMA_2_2, D2D1_LAYER_PARAMETERS, D2D1_LINE_JOIN_ROUND,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_RENDER_TARGET_USAGE_NONE,
     D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES1, D2D1_SWEEP_DIRECTION_CLOCKWISE,
-    D2D1CreateFactory, ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Effect, ID2D1Factory1,
-    ID2D1Geometry, ID2D1Layer, ID2D1LinearGradientBrush, ID2D1PathGeometry,
-    ID2D1RadialGradientBrush, ID2D1SolidColorBrush, ID2D1StrokeStyle,
-};
-use windows::Win32::Graphics::Direct3D::{
-    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_10_0,
-    D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
-};
-use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-    D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
-    D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device,
-    ID3D11DeviceContext, ID3D11Texture2D,
-};
-use windows::Win32::Graphics::DirectComposition::{
-    DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1DCRenderTarget, ID2D1Factory1, ID2D1Geometry,
+    ID2D1Layer, ID2D1LinearGradientBrush, ID2D1PathGeometry, ID2D1RadialGradientBrush,
+    ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
     DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_READING_DIRECTION_LEFT_TO_RIGHT,
-    DWRITE_READING_DIRECTION_RIGHT_TO_LEFT, DWRITE_TEXT_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
-    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
-    DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
-    IDWriteTextLayout,
+    DWRITE_READING_DIRECTION_LEFT_TO_RIGHT, DWRITE_READING_DIRECTION_RIGHT_TO_LEFT,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
+    DWRITE_TEXT_METRICS, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+    DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory,
+    IDWriteTextFormat, IDWriteTextLayout,
 };
-use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
-};
-use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_PRESENT, DXGI_SCALING_STRETCH,
-    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIFactory2, IDXGISurface, IDXGISwapChain1,
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Gdi::{
+    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
+    CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, HBITMAP, HDC,
+    HGDIOBJ, SelectObject,
 };
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory2, GUID_ContainerFormatPng, GUID_WICPixelFormat32bppPBGRA,
@@ -64,7 +46,8 @@ use windows::Win32::Graphics::Imaging::{
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::core::{BOOL, Interface, PCWSTR, w};
+use windows::Win32::UI::WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow};
+use windows::core::{PCWSTR, w};
 use windows_numerics::{Matrix3x2, Vector2};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -96,26 +79,113 @@ struct TextFormatKey {
     wrap: bool,
 }
 
+struct DibSurface {
+    hdc: HDC,
+    hbmp: HBITMAP,
+    old: HGDIOBJ,
+    bits: *mut u8,
+    w: i32,
+    h: i32,
+}
+
+impl DibSurface {
+    fn new() -> Self {
+        Self {
+            hdc: HDC::default(),
+            hbmp: HBITMAP::default(),
+            old: HGDIOBJ::default(),
+            bits: std::ptr::null_mut(),
+            w: 0,
+            h: 0,
+        }
+    }
+
+    fn release(&mut self) {
+        unsafe {
+            if !self.hdc.is_invalid() && !self.old.is_invalid() {
+                SelectObject(self.hdc, self.old);
+            }
+            if !self.hbmp.is_invalid() {
+                let _ = DeleteObject(self.hbmp.into());
+            }
+            if !self.hdc.is_invalid() {
+                let _ = DeleteDC(self.hdc);
+            }
+        }
+        self.hdc = HDC::default();
+        self.hbmp = HBITMAP::default();
+        self.old = HGDIOBJ::default();
+        self.bits = std::ptr::null_mut();
+        self.w = 0;
+        self.h = 0;
+    }
+
+    fn ensure(&mut self, w: i32, h: i32) -> bool {
+        let w = w.max(1);
+        let h = h.max(1);
+        if self.w == w && self.h == h && !self.hbmp.is_invalid() && !self.bits.is_null() {
+            return true;
+        }
+        self.release();
+        unsafe {
+            let hdc = CreateCompatibleDC(None);
+            if hdc.is_invalid() {
+                return false;
+            }
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+            let Ok(hbmp) = CreateDIBSection(Some(hdc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
+            else {
+                let _ = DeleteDC(hdc);
+                return false;
+            };
+            if hbmp.is_invalid() || bits.is_null() {
+                if !hbmp.is_invalid() {
+                    let _ = DeleteObject(hbmp.into());
+                }
+                let _ = DeleteDC(hdc);
+                return false;
+            }
+            let old = SelectObject(hdc, hbmp.into());
+            self.hdc = hdc;
+            self.hbmp = hbmp;
+            self.old = old;
+            self.bits = bits as *mut u8;
+            self.w = w;
+            self.h = h;
+            true
+        }
+    }
+}
+
+impl Drop for DibSurface {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 pub struct GpuEngine {
-    pub d3d: ID3D11Device,
-    pub d3d_ctx: ID3D11DeviceContext,
     pub d2d_factory: ID2D1Factory1,
-    pub dc: ID2D1DeviceContext,
+    pub dc: ID2D1DCRenderTarget,
     pub dwrite: IDWriteFactory,
     pub wic: IWICImagingFactory,
-
-    dcomp: Option<IDCompositionDevice>,
-    dcomp_target: Option<IDCompositionTarget>,
-    dcomp_visual: Option<IDCompositionVisual>,
-    swapchain: Option<IDXGISwapChain1>,
-    swap_bmp: Option<ID2D1Bitmap1>,
-
-    offscreen_tex: Option<ID3D11Texture2D>,
-    offscreen_bmp: Option<ID2D1Bitmap1>,
+    dib: DibSurface,
 
     pub solid: ID2D1SolidColorBrush,
     pub round_stroke: ID2D1StrokeStyle,
     formats: HashMap<TextFormatKey, IDWriteTextFormat>,
+    text_buf: Vec<u16>,
 
     pub dpi_scale: f32,
     pub width_dip: f32,
@@ -124,58 +194,13 @@ pub struct GpuEngine {
     pub px_h: u32,
 
     pub art_rev: u64,
-    pub art_bmp: Option<ID2D1Bitmap1>,
-    pub art_blurred_bmp: Option<ID2D1Bitmap1>,
-    pub shelf_icons: HashMap<PathBuf, ID2D1Bitmap1>,
-}
-
-fn create_d3d() -> windows::core::Result<(ID3D11Device, ID3D11DeviceContext)> {
-    let levels = [
-        D3D_FEATURE_LEVEL_11_1,
-        D3D_FEATURE_LEVEL_11_0,
-        D3D_FEATURE_LEVEL_10_0,
-    ];
-    let mut dev = None;
-    let mut ctx = None;
-    unsafe {
-        if D3D11CreateDevice(
-            None,
-            D3D_DRIVER_TYPE_HARDWARE,
-            windows::Win32::Foundation::HMODULE::default(),
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-            Some(&levels),
-            D3D11_SDK_VERSION,
-            Some(&mut dev),
-            None,
-            Some(&mut ctx),
-        )
-        .is_ok()
-            && let (Some(d), Some(c)) = (dev, ctx)
-        {
-            return Ok((d, c));
-        }
-
-        let mut dev_w = None;
-        let mut ctx_w = None;
-        D3D11CreateDevice(
-            None,
-            D3D_DRIVER_TYPE_WARP,
-            windows::Win32::Foundation::HMODULE::default(),
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-            Some(&levels),
-            D3D11_SDK_VERSION,
-            Some(&mut dev_w),
-            None,
-            Some(&mut ctx_w),
-        )?;
-        Ok((dev_w.unwrap(), ctx_w.unwrap()))
-    }
+    pub art_bmp: Option<ID2D1Bitmap>,
+    pub art_blurred_bmp: Option<ID2D1Bitmap>,
+    pub shelf_icons: HashMap<PathBuf, ID2D1Bitmap>,
 }
 
 impl GpuEngine {
     pub fn new(hwnd: Option<HWND>, width_dip: f32, height_dip: f32) -> windows::core::Result<Self> {
-        let (d3d, d3d_ctx) = create_d3d()?;
-        let dxgi_dev: IDXGIDevice = d3d.cast()?;
         let d2d_factory: ID2D1Factory1 = unsafe {
             D2D1CreateFactory(
                 D2D1_FACTORY_TYPE_SINGLE_THREADED,
@@ -184,8 +209,26 @@ impl GpuEngine {
                 }),
             )?
         };
-        let d2d_dev = unsafe { d2d_factory.CreateDevice(&dxgi_dev)? };
-        let dc = unsafe { d2d_dev.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)? };
+
+        let dpi_scale = if let Some(h) = hwnd {
+            let d = unsafe { GetDpiForWindow(h) };
+            if d > 0 { d as f32 / 96.0 } else { 1.0 }
+        } else {
+            1.0
+        };
+
+        let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+            r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0 * dpi_scale,
+            dpiY: 96.0 * dpi_scale,
+            usage: D2D1_RENDER_TARGET_USAGE_NONE,
+            minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+        };
+        let dc = unsafe { d2d_factory.CreateDCRenderTarget(&rt_props)? };
         let dwrite: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
         let wic: IWICImagingFactory =
             unsafe { CoCreateInstance(&CLSID_WICImagingFactory2, None, CLSCTX_INPROC_SERVER)? };
@@ -202,30 +245,16 @@ impl GpuEngine {
         let round_stroke: ID2D1StrokeStyle =
             unsafe { d2d_factory.CreateStrokeStyle(&stroke_props, None)?.into() };
 
-        let dpi_scale = if let Some(h) = hwnd {
-            let d = unsafe { GetDpiForWindow(h) };
-            if d > 0 { d as f32 / 96.0 } else { 1.0 }
-        } else {
-            1.0
-        };
-
         let mut engine = Self {
-            d3d,
-            d3d_ctx,
             d2d_factory,
             dc,
             dwrite,
             wic,
-            dcomp: None,
-            dcomp_target: None,
-            dcomp_visual: None,
-            swapchain: None,
-            swap_bmp: None,
-            offscreen_tex: None,
-            offscreen_bmp: None,
+            dib: DibSurface::new(),
             solid,
             round_stroke,
-            formats: HashMap::new(),
+            formats: HashMap::with_capacity(24),
+            text_buf: Vec::with_capacity(128),
             dpi_scale,
             width_dip,
             height_dip,
@@ -237,216 +266,109 @@ impl GpuEngine {
             shelf_icons: HashMap::new(),
         };
 
-        if let Some(h) = hwnd {
-            engine.attach_hwnd(h)?;
-        } else {
-            engine.ensure_offscreen_target()?;
-        }
-
+        let init_w = engine.px_w as i32;
+        let init_h = engine.px_h as i32;
+        engine.dib.ensure(init_w, init_h);
         Ok(engine)
-    }
-
-    pub fn attach_hwnd(&mut self, hwnd: HWND) -> windows::core::Result<()> {
-        let d = unsafe { GetDpiForWindow(hwnd) };
-        if d > 0 {
-            self.dpi_scale = d as f32 / 96.0;
-        }
-        self.px_w = (self.width_dip * self.dpi_scale).round().max(1.0) as u32;
-        self.px_h = (self.height_dip * self.dpi_scale).round().max(1.0) as u32;
-
-        unsafe {
-            let dxgi_dev: IDXGIDevice = self.d3d.cast()?;
-            let dxgi_factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
-            let sc_desc = DXGI_SWAP_CHAIN_DESC1 {
-                Width: self.px_w,
-                Height: self.px_h,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                Stereo: BOOL(0),
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: 2,
-                Scaling: DXGI_SCALING_STRETCH,
-                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-                AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
-                Flags: 0,
-            };
-            let sc = dxgi_factory.CreateSwapChainForComposition(&self.d3d, &sc_desc, None)?;
-            let dcomp: IDCompositionDevice = DCompositionCreateDevice(&dxgi_dev)?;
-            let target = dcomp.CreateTargetForHwnd(hwnd, true)?;
-            let visual = dcomp.CreateVisual()?;
-            visual.SetContent(&sc)?;
-            target.SetRoot(&visual)?;
-            dcomp.Commit()?;
-
-            self.dcomp = Some(dcomp);
-            self.dcomp_target = Some(target);
-            self.dcomp_visual = Some(visual);
-            self.swapchain = Some(sc);
-            self.bind_swapchain_bitmap()?;
-        }
-        Ok(())
     }
 
     pub fn resize_for_dpi(&mut self, hwnd: HWND) -> windows::core::Result<()> {
         let d = unsafe { GetDpiForWindow(hwnd) };
         let new_scale = if d > 0 { d as f32 / 96.0 } else { 1.0 };
-        let nw = (self.width_dip * new_scale).round().max(1.0) as u32;
-        let nh = (self.height_dip * new_scale).round().max(1.0) as u32;
-        if (new_scale - self.dpi_scale).abs() < 0.005 && nw == self.px_w && nh == self.px_h {
+        if (new_scale - self.dpi_scale).abs() < 0.005 {
             return Ok(());
         }
         self.dpi_scale = new_scale;
-        self.px_w = nw;
-        self.px_h = nh;
+        self.px_w = (self.width_dip * new_scale).round().max(1.0) as u32;
+        self.px_h = (self.height_dip * new_scale).round().max(1.0) as u32;
         unsafe {
-            self.dc.SetTarget(None);
-            self.swap_bmp = None;
-            if let Some(ref sc) = self.swapchain {
-                sc.ResizeBuffers(
-                    0,
-                    self.px_w,
-                    self.px_h,
-                    DXGI_FORMAT_B8G8R8A8_UNORM,
-                    DXGI_SWAP_CHAIN_FLAG(0),
-                )?;
-                self.bind_swapchain_bitmap()?;
-            }
-            if let Some(ref dcomp) = self.dcomp {
-                let _ = dcomp.Commit();
-            }
+            self.dc.SetDpi(96.0 * self.dpi_scale, 96.0 * self.dpi_scale);
         }
         Ok(())
     }
 
-    unsafe fn bind_swapchain_bitmap(&mut self) -> windows::core::Result<()> {
-        let Some(ref sc) = self.swapchain else {
-            return Ok(());
+    pub fn begin_draw(&mut self) {
+        let w = self.width_dip;
+        let h = self.height_dip;
+        self.begin_draw_region(0.0, w, h);
+    }
+
+    pub fn begin_draw_region(&mut self, crop_x_dip: f32, target_w_dip: f32, target_h_dip: f32) {
+        let w_px = (target_w_dip * self.dpi_scale).round().max(1.0) as i32;
+        let h_px = (target_h_dip * self.dpi_scale).round().max(1.0) as i32;
+        if !self.dib.ensure(w_px, h_px) {
+            return;
+        }
+        self.px_w = w_px as u32;
+        self.px_h = h_px as u32;
+        let rc = RECT {
+            left: 0,
+            top: 0,
+            right: w_px,
+            bottom: h_px,
         };
         unsafe {
-            let surf: IDXGISurface = sc.GetBuffer(0)?;
-            let bp = D2D1_BITMAP_PROPERTIES1 {
-                pixelFormat: D2D1_PIXEL_FORMAT {
-                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                },
-                dpiX: 96.0 * self.dpi_scale,
-                dpiY: 96.0 * self.dpi_scale,
-                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-                colorContext: std::mem::ManuallyDrop::new(None),
-            };
-            let bmp = self.dc.CreateBitmapFromDxgiSurface(&surf, Some(&bp))?;
-            self.dc.SetDpi(96.0 * self.dpi_scale, 96.0 * self.dpi_scale);
-            self.dc.SetTarget(&bmp);
-            self.swap_bmp = Some(bmp);
-        }
-        Ok(())
-    }
-
-    pub fn ensure_offscreen_target(&mut self) -> windows::core::Result<()> {
-        unsafe {
-            let desc = D3D11_TEXTURE2D_DESC {
-                Width: self.px_w,
-                Height: self.px_h,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
-                CPUAccessFlags: 0,
-                MiscFlags: 0,
-            };
-            let mut tex = None;
-            self.d3d.CreateTexture2D(&desc, None, Some(&mut tex))?;
-            let tex = tex.unwrap();
-            let surf: IDXGISurface = tex.cast()?;
-            let bp = D2D1_BITMAP_PROPERTIES1 {
-                pixelFormat: D2D1_PIXEL_FORMAT {
-                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                },
-                dpiX: 96.0 * self.dpi_scale,
-                dpiY: 96.0 * self.dpi_scale,
-                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-                colorContext: std::mem::ManuallyDrop::new(None),
-            };
-            let bmp = self.dc.CreateBitmapFromDxgiSurface(&surf, Some(&bp))?;
-            self.dc.SetDpi(96.0 * self.dpi_scale, 96.0 * self.dpi_scale);
-            self.dc.SetTarget(&bmp);
-            self.offscreen_tex = Some(tex);
-            self.offscreen_bmp = Some(bmp);
-        }
-        Ok(())
-    }
-
-    pub fn begin_draw(&self) {
-        unsafe {
-            if let Some(ref bmp) = self.swap_bmp {
-                self.dc.SetTarget(bmp);
-            } else if let Some(ref bmp) = self.offscreen_bmp {
-                self.dc.SetTarget(bmp);
+            if self.dc.BindDC(self.dib.hdc, &rc).is_ok() {
+                self.dc.SetDpi(96.0 * self.dpi_scale, 96.0 * self.dpi_scale);
+                self.dc.BeginDraw();
+                self.dc.SetTransform(&Matrix3x2::translation(-crop_x_dip, 0.0));
+                self.dc.Clear(Some(&D2D1_COLOR_F::default()));
             }
-            self.dc.BeginDraw();
-            self.dc.Clear(Some(&D2D1_COLOR_F::default()));
         }
     }
 
     pub fn end_draw(&self) {
         unsafe {
+            self.dc.SetTransform(&Matrix3x2::identity());
             let _ = self.dc.EndDraw(None, None);
-            if let Some(ref sc) = self.swapchain {
-                let _ = sc.Present(0, DXGI_PRESENT(0));
+        }
+    }
+
+    pub fn end_draw_live(&self, hwnd: HWND, screen_x: i32, screen_y: i32) {
+        unsafe {
+            self.dc.SetTransform(&Matrix3x2::identity());
+            let _ = self.dc.EndDraw(None, None);
+            if self.dib.hdc.is_invalid() || self.dib.w <= 0 || self.dib.h <= 0 {
+                return;
             }
+            let dst = POINT {
+                x: screen_x,
+                y: screen_y,
+            };
+            let sz = SIZE {
+                cx: self.dib.w,
+                cy: self.dib.h,
+            };
+            let src = POINT { x: 0, y: 0 };
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            let _ = UpdateLayeredWindow(
+                hwnd,
+                None,
+                Some(&dst),
+                Some(&sz),
+                Some(self.dib.hdc),
+                Some(&src),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            );
         }
     }
 
     pub fn save_offscreen_png(&self, out_path: &Path) -> windows::core::Result<()> {
-        let Some(ref src_tex) = self.offscreen_tex else {
+        if self.dib.bits.is_null() || self.dib.w <= 0 || self.dib.h <= 0 {
             return Ok(());
-        };
+        }
+        let w = self.dib.w as u32;
+        let h = self.dib.h as u32;
+        let stride = w * 4;
         unsafe {
-            let desc = D3D11_TEXTURE2D_DESC {
-                Width: self.px_w,
-                Height: self.px_h,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                Usage: D3D11_USAGE_STAGING,
-                BindFlags: 0,
-                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                MiscFlags: 0,
-            };
-            let mut staging = None;
-            self.d3d.CreateTexture2D(&desc, None, Some(&mut staging))?;
-            let staging = staging.unwrap();
-            self.d3d_ctx.CopyResource(&staging, src_tex);
-
-            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            self.d3d_ctx
-                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
-
-            let mut bgra = vec![0u8; (self.px_w * self.px_h * 4) as usize];
-            let dst_stride = (self.px_w * 4) as usize;
-            let src_ptr = mapped.pData as *const u8;
-            for y in 0..self.px_h as usize {
-                let row = std::slice::from_raw_parts(
-                    src_ptr.add(y * mapped.RowPitch as usize),
-                    dst_stride,
-                );
-                bgra[y * dst_stride..(y + 1) * dst_stride].copy_from_slice(row);
-            }
-            self.d3d_ctx.Unmap(&staging, 0);
-
+            let bgra = std::slice::from_raw_parts(self.dib.bits, (stride * h) as usize);
             let wide: Vec<u16> = out_path
                 .as_os_str()
                 .to_string_lossy()
@@ -461,10 +383,10 @@ impl GpuEngine {
             encoder.CreateNewFrame(&mut frame, std::ptr::null_mut())?;
             let frame = frame.unwrap();
             frame.Initialize(None)?;
-            frame.SetSize(self.px_w, self.px_h)?;
+            frame.SetSize(w, h)?;
             let mut fmt = GUID_WICPixelFormat32bppPBGRA;
             frame.SetPixelFormat(&mut fmt)?;
-            frame.WritePixels(self.px_h, dst_stride as u32, &bgra)?;
+            frame.WritePixels(h, stride, bgra)?;
             frame.Commit()?;
             encoder.Commit()?;
         }
@@ -495,10 +417,14 @@ impl GpuEngine {
             return crate::math::app_accent_fallback(fallback_app);
         };
         let accent = extract_accent_from_bgra(&pixels, w, h, fallback_app);
-        if let Some(bmp) = self.create_pbgra_bitmap(w, h, &pixels) {
-            self.art_blurred_bmp = self.make_blurred_bitmap(&bmp, w, h, 20.0);
-            self.art_bmp = Some(bmp);
-        }
+
+        let (dw, dh, small_px) = downscale_pbgra(&pixels, w, h, 128);
+        self.art_bmp = self.create_pbgra_bitmap(dw, dh, &small_px);
+
+        let (bw, bh, mut blur_px) = downscale_pbgra(&small_px, dw, dh, 56);
+        box_blur_pbgra(&mut blur_px, bw as usize, bh as usize, 4, 3);
+        self.art_blurred_bmp = self.create_pbgra_bitmap(bw, bh, &blur_px);
+
         accent
     }
 
@@ -534,17 +460,15 @@ impl GpuEngine {
         }
     }
 
-    pub fn create_pbgra_bitmap(&self, w: u32, h: u32, pixels: &[u8]) -> Option<ID2D1Bitmap1> {
+    pub fn create_pbgra_bitmap(&self, w: u32, h: u32, pixels: &[u8]) -> Option<ID2D1Bitmap> {
         unsafe {
-            let props = D2D1_BITMAP_PROPERTIES1 {
+            let props = D2D1_BITMAP_PROPERTIES {
                 pixelFormat: D2D1_PIXEL_FORMAT {
                     format: DXGI_FORMAT_B8G8R8A8_UNORM,
                     alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
                 },
                 dpiX: 96.0,
                 dpiY: 96.0,
-                bitmapOptions: Default::default(),
-                colorContext: std::mem::ManuallyDrop::new(None),
             };
             self.dc
                 .CreateBitmap(
@@ -560,91 +484,13 @@ impl GpuEngine {
         }
     }
 
-    fn make_blurred_bitmap(
-        &self,
-        src: &ID2D1Bitmap1,
-        w: u32,
-        h: u32,
-        sigma: f32,
-    ) -> Option<ID2D1Bitmap1> {
-        unsafe {
-            let target_w = w.clamp(32, 256);
-            let target_h = h.clamp(32, 256);
-            let bp = D2D1_BITMAP_PROPERTIES1 {
-                pixelFormat: D2D1_PIXEL_FORMAT {
-                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                },
-                dpiX: 96.0,
-                dpiY: 96.0,
-                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
-                colorContext: std::mem::ManuallyDrop::new(None),
-            };
-            let prev_target = self.dc.GetTarget().ok();
-            let dst = self
-                .dc
-                .CreateBitmap(
-                    D2D_SIZE_U {
-                        width: target_w,
-                        height: target_h,
-                    },
-                    None,
-                    0,
-                    &bp,
-                )
-                .ok()?;
-
-            let blur: ID2D1Effect = self.dc.CreateEffect(&CLSID_D2D1GaussianBlur).ok()?;
-            blur.SetInput(0, src, true);
-            let _ = blur.SetValue(
-                D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32,
-                D2D1_PROPERTY_TYPE_FLOAT,
-                &sigma.to_le_bytes(),
-            );
-            let border_hard = 1u32;
-            let _ = blur.SetValue(
-                D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0 as u32,
-                D2D1_PROPERTY_TYPE_UINT32,
-                &border_hard.to_le_bytes(),
-            );
-
-            self.dc.SetTarget(&dst);
-            self.dc.BeginDraw();
-            self.dc.Clear(Some(&D2D1_COLOR_F::default()));
-            if let Ok(out_img) = blur.GetOutput() {
-                let mut cur_xf = Matrix3x2::default();
-                self.dc.GetTransform(&mut cur_xf);
-                let scale_xf = Matrix3x2 {
-                    m11: target_w as f32 / w.max(1) as f32,
-                    m12: 0.0,
-                    m21: 0.0,
-                    m22: target_h as f32 / h.max(1) as f32,
-                    m31: 0.0,
-                    m32: 0.0,
-                };
-                self.dc.SetTransform(&scale_xf);
-                self.dc.DrawImage(
-                    &out_img,
-                    None,
-                    None,
-                    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
-                    Default::default(),
-                );
-                self.dc.SetTransform(&cur_xf);
-            }
-            let _ = self.dc.EndDraw(None, None);
-            self.dc.SetTarget(prev_target.as_ref());
-            Some(dst)
-        }
-    }
-
-    pub fn ensure_shelf_icon(&mut self, path: &Path) -> Option<ID2D1Bitmap1> {
+    pub fn ensure_shelf_icon(&mut self, path: &Path) -> Option<ID2D1Bitmap> {
         if let Some(b) = self.shelf_icons.get(path) {
             return Some(b.clone());
         }
         let (w, h, px) = crate::services::shelf::extract_shell_icon_bgra(path, 64)?;
         let bmp = self.create_pbgra_bitmap(w, h, &px)?;
-        if self.shelf_icons.len() > 64 {
+        if self.shelf_icons.len() > 32 {
             self.shelf_icons.clear();
         }
         self.shelf_icons.insert(path.to_path_buf(), bmp.clone());
@@ -778,11 +624,8 @@ impl GpuEngine {
             ];
             let Ok(gsc) = self.dc.CreateGradientStopCollection(
                 &stops,
-                D2D1_COLOR_SPACE_SRGB,
-                D2D1_COLOR_SPACE_SRGB,
-                D2D1_BUFFER_PRECISION_8BPC_UNORM,
+                D2D1_GAMMA_2_2,
                 D2D1_EXTEND_MODE_CLAMP,
-                D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED,
             ) else {
                 return;
             };
@@ -841,11 +684,8 @@ impl GpuEngine {
             ];
             let Ok(gsc) = self.dc.CreateGradientStopCollection(
                 &stops,
-                D2D1_COLOR_SPACE_SRGB,
-                D2D1_COLOR_SPACE_SRGB,
-                D2D1_BUFFER_PRECISION_8BPC_UNORM,
+                D2D1_GAMMA_2_2,
                 D2D1_EXTEND_MODE_CLAMP,
-                D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED,
             ) else {
                 return;
             };
@@ -932,7 +772,7 @@ impl GpuEngine {
 
     pub fn draw_bitmap_round(
         &self,
-        bmp: &ID2D1Bitmap1,
+        bmp: &ID2D1Bitmap,
         x: f32,
         y: f32,
         w: f32,
@@ -961,7 +801,7 @@ impl GpuEngine {
             let Ok(layer) = self.dc.CreateLayer(None) else {
                 return;
             };
-            let params = D2D1_LAYER_PARAMETERS1 {
+            let params = D2D1_LAYER_PARAMETERS {
                 contentBounds: rr.rect,
                 geometricMask: std::mem::ManuallyDrop::new(Some(g_mask)),
                 maskAntialiasMode: Default::default(),
@@ -985,8 +825,13 @@ impl GpuEngine {
                 right: dx + draw_w,
                 bottom: dy + draw_h,
             };
-            self.dc
-                .DrawBitmap(bmp, Some(&dst), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
+            self.dc.DrawBitmap(
+                bmp,
+                Some(&dst),
+                1.0,
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                None,
+            );
             self.dc.PopLayer();
             let _ = std::mem::ManuallyDrop::into_inner(params.geometricMask);
         }
@@ -995,7 +840,7 @@ impl GpuEngine {
     pub fn push_clip_geometry(&self, geom: &ID2D1Geometry, bounds: D2D_RECT_F) -> Option<ID2D1Layer> {
         unsafe {
             let layer = self.dc.CreateLayer(None).ok()?;
-            let params = D2D1_LAYER_PARAMETERS1 {
+            let params = D2D1_LAYER_PARAMETERS {
                 contentBounds: bounds,
                 geometricMask: std::mem::ManuallyDrop::new(Some(geom.clone())),
                 maskAntialiasMode: Default::default(),
@@ -1012,7 +857,7 @@ impl GpuEngine {
 
     pub fn draw_bitmap_fill_rect(
         &self,
-        bmp: &ID2D1Bitmap1,
+        bmp: &ID2D1Bitmap,
         x: f32,
         y: f32,
         w: f32,
@@ -1041,8 +886,7 @@ impl GpuEngine {
                 bmp,
                 Some(&dst),
                 alpha.clamp(0.0, 1.0),
-                D2D1_INTERPOLATION_MODE_LINEAR,
-                None,
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                 None,
             );
         }
@@ -1063,7 +907,7 @@ impl GpuEngine {
             let geom = self.d2d_factory.CreateRoundedRectangleGeometry(&rr).ok()?;
             let g_mask: ID2D1Geometry = geom.into();
             let layer = self.dc.CreateLayer(None).ok()?;
-            let params = D2D1_LAYER_PARAMETERS1 {
+            let params = D2D1_LAYER_PARAMETERS {
                 contentBounds: rr.rect,
                 geometricMask: std::mem::ManuallyDrop::new(Some(g_mask)),
                 maskAntialiasMode: Default::default(),
@@ -1301,6 +1145,9 @@ impl GpuEngine {
                 };
                 let _ = fmt.SetTrimming(&trim, Some(&ellipsis));
             }
+            if self.formats.len() > 64 {
+                self.formats.clear();
+            }
             self.formats.insert(key, fmt.clone());
             Some(fmt)
         }
@@ -1329,10 +1176,11 @@ impl GpuEngine {
         let Some(fmt) = self.get_text_format(key) else {
             return 0.0;
         };
-        let wide: Vec<u16> = text.encode_utf16().collect();
+        self.text_buf.clear();
+        self.text_buf.extend(text.encode_utf16());
         unsafe {
             let Ok(layout): windows::core::Result<IDWriteTextLayout> =
-                self.dwrite.CreateTextLayout(&wide, &fmt, 4096.0, 256.0)
+                self.dwrite.CreateTextLayout(&self.text_buf, &fmt, 4096.0, 256.0)
             else {
                 return 0.0;
             };
@@ -1375,7 +1223,8 @@ impl GpuEngine {
         let Some(fmt) = self.get_text_format(key) else {
             return;
         };
-        let wide: Vec<u16> = text.encode_utf16().collect();
+        self.text_buf.clear();
+        self.text_buf.extend(text.encode_utf16());
         self.set_brush(color);
         let rect = D2D_RECT_F {
             left: x,
@@ -1385,13 +1234,106 @@ impl GpuEngine {
         };
         unsafe {
             self.dc.DrawText(
-                &wide,
+                &self.text_buf,
                 &fmt,
                 &rect,
                 &self.solid,
                 D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
                 DWRITE_MEASURING_MODE_NATURAL,
             );
+        }
+    }
+}
+
+fn downscale_pbgra(src: &[u8], sw: u32, sh: u32, max_dim: u32) -> (u32, u32, Vec<u8>) {
+    if sw <= max_dim && sh <= max_dim {
+        return (sw, sh, src.to_vec());
+    }
+    let scale = (max_dim as f32 / sw.max(1) as f32).min(max_dim as f32 / sh.max(1) as f32);
+    let dw = ((sw as f32 * scale).round() as u32).max(1);
+    let dh = ((sh as f32 * scale).round() as u32).max(1);
+    let mut dst = vec![0u8; (dw * dh * 4) as usize];
+    for dy in 0..dh {
+        let sy0 = ((dy * sh) / dh).min(sh - 1);
+        let sy1 = (((dy + 1) * sh) / dh).clamp(sy0 + 1, sh);
+        for dx in 0..dw {
+            let sx0 = ((dx * sw) / dw).min(sw - 1);
+            let sx1 = (((dx + 1) * sw) / dw).clamp(sx0 + 1, sw);
+            let mut sb = 0u32;
+            let mut sg = 0u32;
+            let mut sr = 0u32;
+            let mut sa = 0u32;
+            let mut cnt = 0u32;
+            for sy in sy0..sy1 {
+                for sx in sx0..sx1 {
+                    let i = ((sy * sw + sx) * 4) as usize;
+                    sb += src[i] as u32;
+                    sg += src[i + 1] as u32;
+                    sr += src[i + 2] as u32;
+                    sa += src[i + 3] as u32;
+                    cnt += 1;
+                }
+            }
+            let cnt = cnt.max(1);
+            let o = ((dy * dw + dx) * 4) as usize;
+            dst[o] = (sb / cnt) as u8;
+            dst[o + 1] = (sg / cnt) as u8;
+            dst[o + 2] = (sr / cnt) as u8;
+            dst[o + 3] = (sa / cnt) as u8;
+        }
+    }
+    (dw, dh, dst)
+}
+
+fn box_blur_pbgra(buf: &mut [u8], w: usize, h: usize, radius: usize, passes: usize) {
+    if w == 0 || h == 0 || radius == 0 {
+        return;
+    }
+    let mut tmp = vec![0u8; buf.len()];
+    let div = (radius * 2 + 1) as u32;
+    for _ in 0..passes {
+        for y in 0..h {
+            let row = y * w * 4;
+            for x in 0..w {
+                let mut b = 0u32;
+                let mut g = 0u32;
+                let mut r = 0u32;
+                let mut a = 0u32;
+                for k in -(radius as isize)..=(radius as isize) {
+                    let sx = (x as isize + k).clamp(0, w as isize - 1) as usize;
+                    let idx = row + sx * 4;
+                    b += buf[idx] as u32;
+                    g += buf[idx + 1] as u32;
+                    r += buf[idx + 2] as u32;
+                    a += buf[idx + 3] as u32;
+                }
+                let out = row + x * 4;
+                tmp[out] = (b / div) as u8;
+                tmp[out + 1] = (g / div) as u8;
+                tmp[out + 2] = (r / div) as u8;
+                tmp[out + 3] = (a / div) as u8;
+            }
+        }
+        for y in 0..h {
+            for x in 0..w {
+                let mut b = 0u32;
+                let mut g = 0u32;
+                let mut r = 0u32;
+                let mut a = 0u32;
+                for k in -(radius as isize)..=(radius as isize) {
+                    let sy = (y as isize + k).clamp(0, h as isize - 1) as usize;
+                    let idx = (sy * w + x) * 4;
+                    b += tmp[idx] as u32;
+                    g += tmp[idx + 1] as u32;
+                    r += tmp[idx + 2] as u32;
+                    a += tmp[idx + 3] as u32;
+                }
+                let out = (y * w + x) * 4;
+                buf[out] = (b / div) as u8;
+                buf[out + 1] = (g / div) as u8;
+                buf[out + 2] = (r / div) as u8;
+                buf[out + 3] = (a / div) as u8;
+            }
         }
     }
 }

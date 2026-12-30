@@ -27,14 +27,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, EnumDisplayMonitors, HDC,
-    HMONITOR, HRGN, RGN_OR, ScreenToClient, SetWindowRgn,
-};
+use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR, ScreenToClient};
 use windows::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
 use windows::Win32::System::DataExchange::AddClipboardFormatListener;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::{OleInitialize, OleUninitialize, RegisterDragDrop, RevokeDragDrop};
+use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
+use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, ReleaseCapture,
     SetCapture, SetFocus, UnregisterHotKey, VK_BACK, VK_CONTROL, VK_DELETE, VK_END, VK_ESCAPE,
@@ -54,9 +53,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     TPM_LEFTALIGN, TrackPopupMenu, TranslateMessage, WM_ACTIVATE, WM_APP, WM_CHAR,
     WM_CLIPBOARDUPDATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST,
-    WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
-    GWL_EXSTYLE,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, GWL_EXSTYLE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -82,6 +80,7 @@ struct AppRuntime {
     model: AppModel,
 
     running: Arc<AtomicBool>,
+    sys_tab_active: Arc<AtomicBool>,
     evt_rx: Receiver<WorkerEvent>,
     media_tx: Sender<MediaCmd>,
     audio_tx: Sender<AudioCmd>,
@@ -93,7 +92,12 @@ struct AppRuntime {
     spectrum: SpectrumSynthesizer,
 
     monitors: Vec<RECT>,
-    last_rgn_key: Option<[i32; 9]>,
+    pass_through: Option<bool>,
+    crop_x_dip: f32,
+    win_w_dip: f32,
+    win_h_dip: f32,
+    canvas_screen_x: i32,
+    canvas_screen_y: i32,
     pressed_inside: bool,
     prev_lbtn: bool,
     prev_rbtn: bool,
@@ -106,6 +110,8 @@ struct AppRuntime {
 
     last_anim_t: Instant,
     last_spec_t: Instant,
+    last_trim_at: Instant,
+    need_idle_trim: bool,
     anim_timer_active: bool,
     dirty: bool,
 
@@ -153,117 +159,68 @@ impl AppRuntime {
     fn reposition_window(&mut self) {
         self.monitors = enumerate_monitors();
         self.model.monitor_count = self.monitors.len();
+        let _ = self.gpu.resize_for_dpi(self.hwnd);
         let mr = self.target_monitor_rect();
-        let win_w = (CANVAS_W * self.gpu.dpi_scale).round() as i32;
-        let win_h = (CANVAS_H * self.gpu.dpi_scale).round() as i32;
+        let full_w = (CANVAS_W * self.gpu.dpi_scale).round() as i32;
         let mon_w = mr.right - mr.left;
         let off = (self.model.settings.horizontal_offset as f32 * self.gpu.dpi_scale).round() as i32;
-        let x = mr.left + (mon_w - win_w) / 2 + off;
-        let y = mr.top;
-        self.last_rgn_key = None;
-        unsafe {
-            let _ = SetWindowPos(
-                self.hwnd,
-                Some(HWND_TOPMOST),
-                x,
-                y,
-                win_w,
-                win_h,
-                SWP_NOACTIVATE,
-            );
+        self.canvas_screen_x = mr.left + (mon_w - full_w) / 2 + off;
+        self.canvas_screen_y = mr.top;
+        self.dirty = true;
+    }
+
+    fn compute_viewport(&self) -> (f32, f32, f32) {
+        if self.model.expanded
+            || self.ui.exp_fade.value > 0.01
+            || self.ui.pill_w.value > 430.0
+            || self.ui.drag_over_files
+        {
+            let sc = self.model.settings.ui_scale;
+            let ew = (616.0 * sc).clamp(460.0, CANVAS_W);
+            let eh = (328.0 * sc + self.model.settings.top_margin.max(0) as f32).clamp(84.0, CANVAS_H);
+            ((CANVAS_W - ew) * 0.5, ew, eh)
+        } else if self.model.osd.kind != OsdKind::None {
+            let cw = 480.0f32;
+            let ch = 104.0f32;
+            ((CANVAS_W - cw) * 0.5, cw, ch)
+        } else {
+            let cw = 460.0f32;
+            let ch = 84.0f32;
+            ((CANVAS_W - cw) * 0.5, cw, ch)
         }
     }
 
-    fn sync_window_region(&mut self) {
-        let dpi = self.gpu.dpi_scale.max(1.0);
-        if self.model.manual_hidden
-            || (self.model.fullscreen_hidden && self.ui.pill_y.value < -self.ui.pill_h.value * 0.75)
-        {
-            let key = [0, 0, 0, 0, 0, 0, 0, 0, 0];
-            if self.last_rgn_key == Some(key) {
-                return;
-            }
-            self.last_rgn_key = Some(key);
-            unsafe {
-                let rgn = CreateRectRgn(0, 0, 0, 0);
-                let _ = SetWindowRgn(self.hwnd, Some(rgn), false);
-            }
+    #[inline]
+    fn client_to_canvas(&self, cx_px: i32, cy_px: i32) -> (f32, f32) {
+        (
+            cx_px as f32 / self.gpu.dpi_scale + self.crop_x_dip,
+            cy_px as f32 / self.gpu.dpi_scale,
+        )
+    }
+
+    fn set_pass_through(&mut self, enabled: bool) {
+        if self.pass_through == Some(enabled) {
             return;
         }
-
-        let mr = self.ui.main_rect;
-        let is_notch = self.model.settings.style_mode == "notch";
-        let sc = self.model.settings.ui_scale;
-        let ear = if is_notch {
-            if self.model.expanded {
-                14.0 * sc
-            } else {
-                10.0 * sc
-            }
-        } else {
-            0.0
-        };
-        let l = ((mr.x - 3.0) * dpi).floor() as i32;
-        let t = if is_notch {
-            0
-        } else {
-            ((mr.y - 2.0) * dpi).floor().max(0.0) as i32
-        };
-        let r = ((mr.x + mr.w + 3.0) * dpi).ceil() as i32;
-        let b = ((mr.y + mr.h + 6.0) * dpi).ceil() as i32;
-        let diam = ((self.ui.pill_r.value * 2.0 + 4.0) * dpi).round().max(2.0) as i32;
-
-        let sr = self.ui.split_rect.unwrap_or_default();
-        let (sl, st, srig, sbot) = if self.ui.split_rect.is_some() {
-            (
-                ((sr.x - 3.0) * dpi).floor() as i32,
-                if is_notch {
-                    0
-                } else {
-                    ((sr.y - 2.0) * dpi).floor().max(0.0) as i32
-                },
-                ((sr.x + sr.w + 3.0) * dpi).ceil() as i32,
-                ((sr.y + sr.h + 6.0) * dpi).ceil() as i32,
-            )
-        } else {
-            (0, 0, 0, 0)
-        };
-        let ear_px = (ear * dpi).ceil() as i32;
-        let key = [l, t, r, b, diam, sl, srig, sbot, ear_px + if is_notch { 1 } else { 0 }];
-        if self.last_rgn_key == Some(key) {
-            return;
-        }
-        self.last_rgn_key = Some(key);
-
+        self.pass_through = Some(enabled);
         unsafe {
-            let main_rgn: HRGN = if is_notch {
-                let top_extend = (diam / 2 + 2).max(4);
-                let rr = CreateRoundRectRgn(l, -top_extend, r, b, diam, diam);
-                let ear_l = ((mr.x - ear - 2.0) * dpi).floor() as i32;
-                let ear_r = ((mr.x + mr.w + ear + 2.0) * dpi).ceil() as i32;
-                let ear_b = ((ear + 4.0) * dpi).ceil().max(8.0) as i32;
-                let top_rgn = CreateRectRgn(ear_l, 0, ear_r, ear_b.min(b));
-                let _ = CombineRgn(Some(rr), Some(rr), Some(top_rgn), RGN_OR);
-                let _ = DeleteObject(top_rgn.into());
-                rr
+            let ex = GetWindowLongW(self.hwnd, GWL_EXSTYLE) as u32;
+            let new_ex = if enabled {
+                ex | WS_EX_TRANSPARENT.0 | WS_EX_LAYERED.0
             } else {
-                CreateRoundRectRgn(l, t, r, b, diam, diam)
+                (ex & !WS_EX_TRANSPARENT.0) | WS_EX_LAYERED.0
             };
-
-            if self.ui.split_rect.is_some() {
-                let sd = (sr.h * dpi).round().max(4.0) as i32;
-                let sb = CreateRoundRectRgn(sl, st, srig, sbot, sd, sd);
-                let _ = CombineRgn(Some(main_rgn), Some(main_rgn), Some(sb), RGN_OR);
-                let _ = DeleteObject(sb.into());
-                // Include neck bridge when close to capsule
-                if sl > r - 20 && sl < r + 20 {
-                    let br = CreateRectRgn((r - 12).min(sl), st + 2, sl + 10, sbot - 4);
-                    let _ = CombineRgn(Some(main_rgn), Some(main_rgn), Some(br), RGN_OR);
-                    let _ = DeleteObject(br.into());
-                }
+            if new_ex != ex {
+                SetWindowLongW(self.hwnd, GWL_EXSTYLE, new_ex as i32);
             }
-            let _ = SetWindowRgn(self.hwnd, Some(main_rgn), false);
         }
+    }
+
+    fn sync_sys_tab_flag(&self) {
+        self.sys_tab_active.store(
+            self.model.expanded && self.model.active_tab == TabId::System,
+            Ordering::Relaxed,
+        );
     }
 
     fn sync_hit_and_hover(&mut self) {
@@ -272,7 +229,7 @@ impl AppRuntime {
             self.ui.hovered_capsule = false;
             self.ui.hover_enter_time = None;
             self.auto_expand_done = false;
-            self.sync_window_region();
+            self.set_pass_through(true);
             return;
         }
         let mut pt = POINT::default();
@@ -280,8 +237,7 @@ impl AppRuntime {
             let _ = GetCursorPos(&mut pt);
             let _ = ScreenToClient(self.hwnd, &mut pt);
         }
-        let cx = pt.x as f32 / self.gpu.dpi_scale;
-        let cy = pt.y as f32 / self.gpu.dpi_scale;
+        let (cx, cy) = self.client_to_canvas(pt.x, pt.y);
         let prev_x = self.ui.cursor_x;
         let prev_y = self.ui.cursor_y;
         self.ui.cursor_x = cx;
@@ -300,6 +256,9 @@ impl AppRuntime {
         } else if l_just_pressed && inside {
             self.pressed_inside = true;
         }
+
+        let is_dragging = self.ui.active_slider.is_some() || self.pressed_inside;
+        self.set_pass_through(!(inside || is_dragging));
 
         // Click anywhere outside expanded island collapses cleanly (unless modal dialog open)
         if self.model.expanded
@@ -351,6 +310,7 @@ impl AppRuntime {
         self.model.osd = OsdState::default();
         self.model.expanded = true;
         self.model.manual_hidden = false;
+        self.sync_sys_tab_flag();
         if self.model.fullscreen_hidden {
             self.fs_override = true;
             self.reveal_from_fullscreen();
@@ -375,6 +335,8 @@ impl AppRuntime {
             self.model.expanded = false;
             self.model.note_focused = false;
             self.fs_override = false;
+            self.sync_sys_tab_flag();
+            self.need_idle_trim = true;
             self.ensure_noactivate_style();
             self.ensure_anim_running();
         }
@@ -417,10 +379,11 @@ impl AppRuntime {
         self.model.fullscreen_hidden = true;
         self.pressed_inside = false;
         self.ui.hovered_capsule = false;
-        self.sync_window_region();
+        self.set_pass_through(true);
         if self.model.expanded {
             self.model.expanded = false;
             self.model.note_focused = false;
+            self.sync_sys_tab_flag();
         }
         self.fs_hide_pending_at = Some(Instant::now() + Duration::from_millis(290));
         self.ensure_anim_running();
@@ -525,6 +488,7 @@ impl AppRuntime {
                     } else if st.active {
                         st.accent = self.model.media.accent;
                     }
+                    st.thumb_bytes = None;
                     self.model.media = st;
                     self.ensure_anim_running();
                 }
@@ -702,9 +666,20 @@ impl AppRuntime {
             self.reveal_from_fullscreen();
         }
 
-        // Gentle clock minute refresh when completely idle
+        // Gentle clock minute refresh + idle working-set reclaim of cold startup pages
         if !self.anim_timer_active && !self.model.fullscreen_hidden && !self.model.manual_hidden {
             self.dirty = true;
+        }
+        if self.need_idle_trim
+            && !self.model.expanded
+            && !self.anim_timer_active
+            && self.last_trim_at.elapsed() >= Duration::from_secs(3)
+        {
+            self.need_idle_trim = false;
+            self.last_trim_at = Instant::now();
+            unsafe {
+                let _ = EmptyWorkingSet(GetCurrentProcess());
+            }
         }
     }
 
@@ -724,15 +699,25 @@ impl AppRuntime {
         let dt = now.duration_since(self.last_anim_t).as_secs_f32().clamp(0.001, 0.05);
         self.last_anim_t = now;
         let still_anim = self.ui.step(&self.model, dt);
-        if still_anim || self.dirty {
+        let (crop_x, vw, vh) = self.compute_viewport();
+        let vp_changed = (crop_x - self.crop_x_dip).abs() > 0.5
+            || (vw - self.win_w_dip).abs() > 0.5
+            || (vh - self.win_h_dip).abs() > 0.5;
+        if still_anim || self.dirty || vp_changed {
             self.dirty = false;
-            self.gpu.begin_draw();
+            self.crop_x_dip = crop_x;
+            self.win_w_dip = vw;
+            self.win_h_dip = vh;
+            self.gpu.begin_draw_region(crop_x, vw, vh);
             self.ui.render(&mut self.gpu, &self.model);
-            self.gpu.end_draw();
-            self.sync_window_region();
+            let sx = self.canvas_screen_x + (crop_x * self.gpu.dpi_scale).round() as i32;
+            self.gpu.end_draw_live(self.hwnd, sx, self.canvas_screen_y);
         }
         if !still_anim && self.anim_timer_active {
             self.anim_timer_active = false;
+            if !self.model.expanded {
+                self.need_idle_trim = true;
+            }
             unsafe {
                 let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(Some(self.hwnd), TIMER_ANIM);
             }
@@ -807,6 +792,7 @@ impl AppRuntime {
                 if tab != TabId::Focus {
                     self.model.note_focused = false;
                 }
+                self.sync_sys_tab_flag();
                 self.ensure_anim_running();
             }
             UiAction::MediaToggle => {
@@ -1087,8 +1073,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             unsafe {
                 let _ = ScreenToClient(hwnd, &mut pt);
             }
-            let lx = pt.x as f32 / rt.gpu.dpi_scale;
-            let ly = pt.y as f32 / rt.gpu.dpi_scale;
+            let (lx, ly) = rt.client_to_canvas(pt.x, pt.y);
             if rt.ui.hit_test_capsule(lx, ly) || rt.ui.active_slider.is_some() {
                 return LRESULT(HTCLIENT as isize);
             }
@@ -1111,8 +1096,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 let _ = GetCursorPos(&mut pt);
                 let _ = ScreenToClient(hwnd, &mut pt);
             }
-            let lx = pt.x as f32 / rt.gpu.dpi_scale;
-            let ly = pt.y as f32 / rt.gpu.dpi_scale;
+            let (lx, ly) = rt.client_to_canvas(pt.x, pt.y);
             if let Some(nr) = rt.ui.note_rect
                 && nr.contains(lx, ly)
             {
@@ -1136,8 +1120,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             return LRESULT(1);
         }
         WM_MOUSEMOVE => {
-            let lx = (lparam.0 & 0xFFFF) as i16 as f32 / rt.gpu.dpi_scale;
-            let ly = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / rt.gpu.dpi_scale;
+            let (lx, ly) = rt.client_to_canvas(
+                (lparam.0 & 0xFFFF) as i16 as i32,
+                ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+            );
             rt.ui.cursor_x = lx;
             rt.ui.cursor_y = ly;
             if let Some(kind) = rt.ui.active_slider.clone()
@@ -1162,8 +1148,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             return LRESULT(0);
         }
         WM_LBUTTONDOWN => {
-            let lx = (lparam.0 & 0xFFFF) as i16 as f32 / rt.gpu.dpi_scale;
-            let ly = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / rt.gpu.dpi_scale;
+            let (lx, ly) = rt.client_to_canvas(
+                (lparam.0 & 0xFFFF) as i16 as i32,
+                ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+            );
             rt.ui.cursor_x = lx;
             rt.ui.cursor_y = ly;
             rt.model.note_focused = false;
@@ -1199,7 +1187,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             return LRESULT(0);
         }
         WM_LBUTTONUP => {
-            let lx = (lparam.0 & 0xFFFF) as i16 as f32 / rt.gpu.dpi_scale;
+            let (lx, _) = rt.client_to_canvas((lparam.0 & 0xFFFF) as i16 as i32, 0);
             if let Some(kind) = rt.ui.active_slider.take() {
                 unsafe {
                     let _ = ReleaseCapture();
@@ -1219,8 +1207,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_RBUTTONUP => {
             if !rt.model.expanded {
-                let lx = (lparam.0 & 0xFFFF) as i16 as f32 / rt.gpu.dpi_scale;
-                let ly = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / rt.gpu.dpi_scale;
+                let (lx, ly) = rt.client_to_canvas(
+                    (lparam.0 & 0xFFFF) as i16 as i32,
+                    ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+                );
                 if rt.ui.hit_test_capsule(lx, ly) {
                     rt.expand(Some(TabId::Settings));
                 }
@@ -1236,8 +1226,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             unsafe {
                 let _ = ScreenToClient(hwnd, &mut pt);
             }
-            let lx = pt.x as f32 / rt.gpu.dpi_scale;
-            let ly = pt.y as f32 / rt.gpu.dpi_scale;
+            let (lx, ly) = rt.client_to_canvas(pt.x, pt.y);
 
             if rt.model.expanded && rt.ui.scroll(lx, ly, delta) {
                 rt.dirty = true;
@@ -1433,14 +1422,14 @@ pub fn run_live() -> i32 {
             WS_EX_TOPMOST
                 | WS_EX_TOOLWINDOW
                 | WS_EX_NOACTIVATE
-                | WS_EX_NOREDIRECTIONBITMAP,
+                | WS_EX_LAYERED,
             cls_name,
             w!("WinIsland"),
             WS_POPUP,
             CW_USEDEFAULT,
             0,
-            CANVAS_W as i32,
-            CANVAS_H as i32,
+            460,
+            84,
             None,
             None,
             Some(hinst.into()),
@@ -1463,7 +1452,7 @@ pub fn run_live() -> i32 {
         );
     }
 
-    let gpu = match GpuEngine::new(Some(hwnd), CANVAS_W, CANVAS_H) {
+    let gpu = match GpuEngine::new(Some(hwnd), 460.0, 84.0) {
         Ok(g) => g,
         Err(_) => {
             unsafe {
@@ -1475,6 +1464,7 @@ pub fn run_live() -> i32 {
     };
 
     let running = Arc::new(AtomicBool::new(true));
+    let sys_tab_active = Arc::new(AtomicBool::new(false));
     let (evt_tx, evt_rx) = channel();
     let (media_tx, media_rx) = channel();
     let (audio_tx, audio_rx) = channel();
@@ -1488,7 +1478,7 @@ pub fn run_live() -> i32 {
 
     spawn_audio_worker(running.clone(), audio_rx, evt_tx.clone(), wake_fn.clone());
     spawn_media_worker(running.clone(), media_rx, evt_tx.clone(), wake_fn.clone());
-    spawn_system_worker(running.clone(), evt_tx.clone(), wake_fn.clone());
+    spawn_system_worker(running.clone(), sys_tab_active.clone(), evt_tx.clone(), wake_fn.clone());
     spawn_notification_worker(running.clone(), notif_dismiss_rx, evt_tx.clone(), wake_fn.clone());
     spawn_ipc_server(evt_tx, wake_fn);
 
@@ -1538,6 +1528,7 @@ pub fn run_live() -> i32 {
         ui,
         model,
         running,
+        sys_tab_active,
         evt_rx,
         media_tx,
         audio_tx,
@@ -1547,7 +1538,12 @@ pub fn run_live() -> i32 {
         clip_store,
         spectrum: SpectrumSynthesizer::new(),
         monitors,
-        last_rgn_key: None,
+        pass_through: None,
+        crop_x_dip: 0.0,
+        win_w_dip: 0.0,
+        win_h_dip: 0.0,
+        canvas_screen_x: 0,
+        canvas_screen_y: 0,
         pressed_inside: false,
         prev_lbtn: false,
         prev_rbtn: false,
@@ -1558,6 +1554,8 @@ pub fn run_live() -> i32 {
         auto_expand_done: false,
         last_anim_t: Instant::now(),
         last_spec_t: Instant::now(),
+        last_trim_at: Instant::now(),
+        need_idle_trim: true,
         anim_timer_active: true,
         dirty: true,
         nid,
@@ -1565,6 +1563,7 @@ pub fn run_live() -> i32 {
 
     rt.reposition_window();
     rt.tick_render();
+    rt.set_pass_through(true);
 
     let rt_ptr: *mut AppRuntime = &mut *rt;
     unsafe {

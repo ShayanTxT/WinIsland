@@ -453,19 +453,26 @@ impl UiState {
         let surface_c0 = base_rgb.tint(self.accent, tint_strength).with_alpha(base_alpha);
         let surface_c1 = base_rgb.with_alpha(base_alpha);
 
-        // 1. Soft Ambient Rim Glow (kept tight inside window clip region)
+        // 1. Soft Ambient Rim Glow (kept smoothly within per-pixel alpha canvas)
         if m.settings.ambient_glow
             && !m.fullscreen_hidden
-            && m.expanded
+            && (m.media.active || m.expanded || m.osd.kind != OsdKind::None)
             && theme != "obsidian"
         {
+            let glow_op = if m.expanded {
+                0.32
+            } else if m.media.is_playing() {
+                0.28
+            } else {
+                0.15
+            };
             g.fill_radial_glow(
                 px + pw * 0.5,
                 py + ph * 0.5,
-                pw * 0.48,
-                ph * 0.48,
-                self.accent.with_alpha(0.18),
-                self.accent.with_alpha(0.06),
+                pw * 0.54 + 20.0,
+                ph * 0.54 + 12.0,
+                self.accent.with_alpha(0.55 * glow_op),
+                self.accent.with_alpha(0.18 * glow_op),
                 self.accent.with_alpha(0.0),
             );
         }

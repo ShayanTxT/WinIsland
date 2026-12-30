@@ -2,12 +2,12 @@
 
 use crate::state::{PrivacyStatus, SystemStats, WorkerEvent};
 use std::collections::HashSet;
-use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
+use std::ffi::{c_int, c_uint, c_void};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{ERROR_SUCCESS, FILETIME};
+use windows::Win32::Foundation::{ERROR_SUCCESS, FILETIME, FreeLibrary, HMODULE};
 use windows::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2};
 use windows::Win32::NetworkManagement::Ndis::IF_OPER_STATUS;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
@@ -194,7 +194,9 @@ struct NvmlMemory {
 }
 
 struct NvmlProbe {
+    dll: HMODULE,
     handle: *mut c_void,
+    fn_shutdown: Option<unsafe extern "C" fn() -> c_int>,
     fn_util: unsafe extern "C" fn(*mut c_void, *mut NvmlUtil) -> c_int,
     fn_temp: unsafe extern "C" fn(*mut c_void, c_uint, *mut c_uint) -> c_int,
     fn_mem: unsafe extern "C" fn(*mut c_void, *mut NvmlMemory) -> c_int,
@@ -206,24 +208,48 @@ impl NvmlProbe {
     fn try_load() -> Option<Self> {
         unsafe {
             let dll = LoadLibraryW(w!("nvml.dll")).ok()?;
-            let init_p = GetProcAddress(dll, s!("nvmlInit_v2"))?;
-            let get_dev_p = GetProcAddress(dll, s!("nvmlDeviceGetHandleByIndex_v2"))?;
-            let util_p = GetProcAddress(dll, s!("nvmlDeviceGetUtilizationRates"))?;
-            let temp_p = GetProcAddress(dll, s!("nvmlDeviceGetTemperature"))?;
-            let mem_p = GetProcAddress(dll, s!("nvmlDeviceGetMemoryInfo"))?;
+            let Some(init_p) = GetProcAddress(dll, s!("nvmlInit_v2")) else {
+                let _ = FreeLibrary(dll);
+                return None;
+            };
+            let Some(get_dev_p) = GetProcAddress(dll, s!("nvmlDeviceGetHandleByIndex_v2")) else {
+                let _ = FreeLibrary(dll);
+                return None;
+            };
+            let Some(util_p) = GetProcAddress(dll, s!("nvmlDeviceGetUtilizationRates")) else {
+                let _ = FreeLibrary(dll);
+                return None;
+            };
+            let Some(temp_p) = GetProcAddress(dll, s!("nvmlDeviceGetTemperature")) else {
+                let _ = FreeLibrary(dll);
+                return None;
+            };
+            let Some(mem_p) = GetProcAddress(dll, s!("nvmlDeviceGetMemoryInfo")) else {
+                let _ = FreeLibrary(dll);
+                return None;
+            };
+            let shut_p = GetProcAddress(dll, s!("nvmlShutdown"));
 
             let fn_init: unsafe extern "C" fn() -> c_int = std::mem::transmute(init_p);
             if fn_init() != 0 {
+                let _ = FreeLibrary(dll);
                 return None;
             }
             let fn_get_dev: unsafe extern "C" fn(c_uint, *mut *mut c_void) -> c_int =
                 std::mem::transmute(get_dev_p);
             let mut handle: *mut c_void = std::ptr::null_mut();
             if fn_get_dev(0, &mut handle) != 0 || handle.is_null() {
+                if let Some(sp) = shut_p {
+                    let fn_shut: unsafe extern "C" fn() -> c_int = std::mem::transmute(sp);
+                    let _ = fn_shut();
+                }
+                let _ = FreeLibrary(dll);
                 return None;
             }
             Some(Self {
+                dll,
                 handle,
+                fn_shutdown: shut_p.map(|p| std::mem::transmute(p)),
                 fn_util: std::mem::transmute(util_p),
                 fn_temp: std::mem::transmute(temp_p),
                 fn_mem: std::mem::transmute(mem_p),
@@ -260,6 +286,17 @@ impl NvmlProbe {
     }
 }
 
+impl Drop for NvmlProbe {
+    fn drop(&mut self) {
+        unsafe {
+            if let Some(sh) = self.fn_shutdown {
+                let _ = sh();
+            }
+            let _ = FreeLibrary(self.dll);
+        }
+    }
+}
+
 fn net_bytes_totals() -> (u64, u64) {
     let mut rx = 0u64;
     let mut tx = 0u64;
@@ -283,8 +320,6 @@ fn net_bytes_totals() -> (u64, u64) {
             FreeMibTable(table as *const c_void);
         }
     }
-    let _ = CStr::from_bytes_with_nul(b"\0");
-    let _ = std::ptr::null::<c_char>();
     (rx, tx)
 }
 
@@ -305,26 +340,20 @@ fn query_power() -> (Option<u8>, bool) {
 
 pub fn spawn_system_worker(
     running: Arc<AtomicBool>,
+    sys_tab_active: Arc<AtomicBool>,
     tx: Sender<WorkerEvent>,
     on_wake: impl Fn() + Send + Sync + 'static,
 ) {
     std::thread::Builder::new()
         .name("winisland-sys".into())
         .spawn(move || {
-            let nvml = NvmlProbe::try_load();
+            let mut nvml: Option<NvmlProbe> = None;
             let mut prev_idle = 0u64;
             let mut prev_kernel = 0u64;
             let mut prev_user = 0u64;
-            unsafe {
-                let (mut fi, mut fk, mut fu) =
-                    (FILETIME::default(), FILETIME::default(), FILETIME::default());
-                if GetSystemTimes(Some(&mut fi), Some(&mut fk), Some(&mut fu)).is_ok() {
-                    prev_idle = filetime_u64(fi);
-                    prev_kernel = filetime_u64(fk);
-                    prev_user = filetime_u64(fu);
-                }
-            }
-            let (mut prev_rx, mut prev_tx) = net_bytes_totals();
+            let mut net_inited = false;
+            let mut prev_rx = 0u64;
+            let mut prev_tx = 0u64;
             let mut prev_net_t = Instant::now();
 
             let mut prev_caps = is_key_toggled(VK_CAPITAL.0);
@@ -335,7 +364,8 @@ pub fn spawn_system_worker(
             let mut priv_inited = false;
             let mut last_priv_t = Instant::now() - Duration::from_secs(2);
             let mut last_stats_t = Instant::now() - Duration::from_secs(2);
-            let mut last_gpu_t = Instant::now() - Duration::from_secs(5);
+            let mut last_pwr_t = Instant::now();
+            let mut last_sys_seen = Instant::now() - Duration::from_secs(10);
             let mut gpu_cache = (None, None, None);
 
             while running.load(Ordering::Relaxed) {
@@ -361,7 +391,21 @@ pub fn spawn_system_worker(
                     on_wake();
                 }
 
-                if now.duration_since(last_priv_t) >= Duration::from_millis(600) {
+                if now.duration_since(last_pwr_t) >= Duration::from_millis(800) {
+                    last_pwr_t = now;
+                    let (batt_pct, plugged) = query_power();
+                    if plugged != prev_plugged && prev_batt_pct.is_some() {
+                        let _ = tx.send(WorkerEvent::PowerChanged {
+                            plugged,
+                            pct: batt_pct,
+                        });
+                        on_wake();
+                    }
+                    prev_batt_pct = batt_pct;
+                    prev_plugged = plugged;
+                }
+
+                if now.duration_since(last_priv_t) >= Duration::from_millis(850) {
                     last_priv_t = now;
                     let mic = query_capability_active("microphone");
                     let cam = query_capability_active("webcam");
@@ -396,86 +440,101 @@ pub fn spawn_system_worker(
                     }
                 }
 
-                if now.duration_since(last_stats_t) >= Duration::from_secs(1) {
-                    last_stats_t = now;
-                    let mut cpu_pct = 0.0f32;
-                    unsafe {
-                        let (mut fi, mut fk, mut fu) =
-                            (FILETIME::default(), FILETIME::default(), FILETIME::default());
-                        if GetSystemTimes(Some(&mut fi), Some(&mut fk), Some(&mut fu)).is_ok() {
-                            let idle = filetime_u64(fi);
-                            let kernel = filetime_u64(fk);
-                            let user = filetime_u64(fu);
-                            let d_idle = idle.saturating_sub(prev_idle);
-                            let d_tot = kernel
-                                .saturating_sub(prev_kernel)
-                                .saturating_add(user.saturating_sub(prev_user));
-                            if d_tot > 0 {
-                                cpu_pct = ((d_tot.saturating_sub(d_idle)) as f64 / d_tot as f64 * 100.0)
-                                    .clamp(0.0, 100.0) as f32;
+                let want_sys = sys_tab_active.load(Ordering::Relaxed);
+                if want_sys {
+                    last_sys_seen = now;
+                    if now.duration_since(last_stats_t) >= Duration::from_millis(900) {
+                        last_stats_t = now;
+                        if nvml.is_none() {
+                            nvml = NvmlProbe::try_load();
+                        }
+                        if prev_idle == 0 {
+                            unsafe {
+                                let (mut fi, mut fk, mut fu) =
+                                    (FILETIME::default(), FILETIME::default(), FILETIME::default());
+                                if GetSystemTimes(Some(&mut fi), Some(&mut fk), Some(&mut fu)).is_ok() {
+                                    prev_idle = filetime_u64(fi);
+                                    prev_kernel = filetime_u64(fk);
+                                    prev_user = filetime_u64(fu);
+                                }
                             }
-                            prev_idle = idle;
-                            prev_kernel = kernel;
-                            prev_user = user;
                         }
-                    }
+                        let mut cpu_pct = 0.0f32;
+                        unsafe {
+                            let (mut fi, mut fk, mut fu) =
+                                (FILETIME::default(), FILETIME::default(), FILETIME::default());
+                            if GetSystemTimes(Some(&mut fi), Some(&mut fk), Some(&mut fu)).is_ok() {
+                                let idle = filetime_u64(fi);
+                                let kernel = filetime_u64(fk);
+                                let user = filetime_u64(fu);
+                                let d_idle = idle.saturating_sub(prev_idle);
+                                let d_tot = kernel
+                                    .saturating_sub(prev_kernel)
+                                    .saturating_add(user.saturating_sub(prev_user));
+                                if d_tot > 0 {
+                                    cpu_pct = ((d_tot.saturating_sub(d_idle)) as f64 / d_tot as f64 * 100.0)
+                                        .clamp(0.0, 100.0) as f32;
+                                }
+                                prev_idle = idle;
+                                prev_kernel = kernel;
+                                prev_user = user;
+                            }
+                        }
 
-                    let (mut ram_pct, mut ram_used_gb, mut ram_total_gb) = (0.0, 0.0, 0.0);
-                    unsafe {
-                        let mut ms = MEMORYSTATUSEX {
-                            dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
-                            ..Default::default()
+                        let (mut ram_pct, mut ram_used_gb, mut ram_total_gb) = (0.0, 0.0, 0.0);
+                        unsafe {
+                            let mut ms = MEMORYSTATUSEX {
+                                dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+                                ..Default::default()
+                            };
+                            if GlobalMemoryStatusEx(&mut ms).is_ok() && ms.ullTotalPhys > 0 {
+                                ram_total_gb = (ms.ullTotalPhys as f64 / (1024.0 * 1024.0 * 1024.0)) as f32;
+                                let used = ms.ullTotalPhys.saturating_sub(ms.ullAvailPhys);
+                                ram_used_gb = (used as f64 / (1024.0 * 1024.0 * 1024.0)) as f32;
+                                ram_pct = ms.dwMemoryLoad as f32;
+                            }
+                        }
+
+                        let (rx, tx_b) = net_bytes_totals();
+                        let (down_kbps, up_kbps) = if net_inited {
+                            let dt = now.duration_since(prev_net_t).as_secs_f64().max(0.1);
+                            (
+                                (rx.saturating_sub(prev_rx) as f64) / 1024.0 / dt,
+                                (tx_b.saturating_sub(prev_tx) as f64) / 1024.0 / dt,
+                            )
+                        } else {
+                            net_inited = true;
+                            (0.0, 0.0)
                         };
-                        if GlobalMemoryStatusEx(&mut ms).is_ok() && ms.ullTotalPhys > 0 {
-                            ram_total_gb = (ms.ullTotalPhys as f64 / (1024.0 * 1024.0 * 1024.0)) as f32;
-                            let used = ms.ullTotalPhys.saturating_sub(ms.ullAvailPhys);
-                            ram_used_gb = (used as f64 / (1024.0 * 1024.0 * 1024.0)) as f32;
-                            ram_pct = ms.dwMemoryLoad as f32;
-                        }
-                    }
+                        prev_rx = rx;
+                        prev_tx = tx_b;
+                        prev_net_t = now;
 
-                    let (rx, tx_b) = net_bytes_totals();
-                    let dt = now.duration_since(prev_net_t).as_secs_f64().max(0.1);
-                    let down_kbps = (rx.saturating_sub(prev_rx) as f64) / 1024.0 / dt;
-                    let up_kbps = (tx_b.saturating_sub(prev_tx) as f64) / 1024.0 / dt;
-                    prev_rx = rx;
-                    prev_tx = tx_b;
-                    prev_net_t = now;
-
-                    if now.duration_since(last_gpu_t) >= Duration::from_secs(2) {
-                        last_gpu_t = now;
                         if let Some(ref probe) = nvml {
                             gpu_cache = probe.query();
                         }
-                    }
 
-                    let (batt_pct, plugged) = query_power();
-                    if plugged != prev_plugged && prev_batt_pct.is_some() {
-                        let _ = tx.send(WorkerEvent::PowerChanged {
-                            plugged,
-                            pct: batt_pct,
-                        });
+                        let _ = tx.send(WorkerEvent::SystemStatsUpdated(SystemStats {
+                            cpu_pct,
+                            ram_pct,
+                            ram_used_gb,
+                            ram_total_gb,
+                            net_down_kbps: down_kbps,
+                            net_up_kbps: up_kbps,
+                            gpu_pct: gpu_cache.0,
+                            gpu_temp: gpu_cache.1,
+                            gpu_vram_pct: gpu_cache.2,
+                            battery_pct: prev_batt_pct,
+                            battery_plugged: prev_plugged,
+                        }));
+                        on_wake();
                     }
-                    prev_batt_pct = batt_pct;
-                    prev_plugged = plugged;
-
-                    let _ = tx.send(WorkerEvent::SystemStatsUpdated(SystemStats {
-                        cpu_pct,
-                        ram_pct,
-                        ram_used_gb,
-                        ram_total_gb,
-                        net_down_kbps: down_kbps,
-                        net_up_kbps: up_kbps,
-                        gpu_pct: gpu_cache.0,
-                        gpu_temp: gpu_cache.1,
-                        gpu_vram_pct: gpu_cache.2,
-                        battery_pct: batt_pct,
-                        battery_plugged: plugged,
-                    }));
-                    on_wake();
+                } else if nvml.is_some() && now.duration_since(last_sys_seen) >= Duration::from_secs(4) {
+                    nvml = None;
+                    net_inited = false;
                 }
 
-                std::thread::sleep(Duration::from_millis(80));
+                std::thread::sleep(Duration::from_millis(90));
             }
         })
         .ok();
